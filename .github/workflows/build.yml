@@ -23,14 +23,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Free disk space
-        run: |
-          df -h /
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
-            /usr/local/.ghcup /opt/hostedtoolcache /usr/local/share/boost \
-            /usr/lib/jvm /opt/pipx /usr/local/lib/node_modules 2>/dev/null || true
-          df -h /
-
       - name: Install deps
         run: |
           sudo apt-get update -qq
