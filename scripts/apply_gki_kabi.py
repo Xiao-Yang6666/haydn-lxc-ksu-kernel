@@ -223,10 +223,32 @@ def fix_btrfs_probe_user_write():
         print("patched", p, "(probe_user_write helper)")
 
 
+def fix_fdinfo_fanotify():
+    """The SUSFS patch changes show_fdinfo()'s callback to take a struct file*
+    when SUS_MOUNT/SUS_KSTAT are on, but only updates inotify_fdinfo; the
+    fanotify path was never compiled because stock has CONFIG_FANOTIFY=n."""
+    p = "fs/notify/fdinfo.c"
+    with open(p) as f:
+        c = f.read()
+    old = "static void fanotify_fdinfo(struct seq_file *m, struct fsnotify_mark *mark)\n{\n"
+    new = ("static void fanotify_fdinfo(struct seq_file *m, struct fsnotify_mark *mark,\n"
+           "\t\t\t   struct file *file)\n{\n\t(void)file;\n")
+    if "struct file *file)\n{\n\t(void)file;" in c:
+        return
+    if "show(m, mark, f);" not in c:
+        print("INFO: fdinfo.c show_fdinfo still 2-arg, skip fanotify fix")
+        return
+    c = must_replace(c, old, new, "fanotify_fdinfo signature", p)
+    with open(p, "w") as f:
+        f.write(c)
+    print("patched", p, "(fanotify_fdinfo 3-arg callback)")
+
+
 if __name__ == "__main__":
     apply_sched_h("include/linux/sched.h")
     apply_user_h("include/linux/sched/user.h")
     apply_netdevice_h("include/linux/netdevice.h")
     fix_trace_include_path()
     fix_btrfs_probe_user_write()
+    fix_fdinfo_fanotify()
     print("GKI kABI patches applied successfully")
