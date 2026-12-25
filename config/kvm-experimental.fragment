@@ -1,0 +1,13 @@
+# ============================================================
+# EXPERIMENTAL KVM group (NOT for the main/flashed kernel)
+# Only for one boot test to collect evidence on haydn.
+# WARNING: KVM selects PREEMPT_NOTIFIERS (task_struct, moved to
+# KABI slot 4 by apply_gki_kabi.py) and MMU_NOTIFIER (adds
+# mmu_notifier_mm to struct mm_struct, which has NO KABI slot),
+# so this variant is NOT strictly kABI-preserving; the vendor
+# module CRC gate decides whether it could ever be flashed.
+# ============================================================
+CONFIG_VIRTUALIZATION=y
+CONFIG_KVM=y
+CONFIG_VHOST=y
+CONFIG_VHOST_NET=y

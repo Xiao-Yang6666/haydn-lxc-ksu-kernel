@@ -1,37 +1,56 @@
 #!/usr/bin/env python3
-"""Apply official Droidspaces GKI kABI patches to haydn 5.4 kernel source.
+"""Apply GKI kABI-preserving patches to the haydn 5.4 kernel source.
 
-haydn 5.4 kernel already has:
-- task_struct: ANDROID_KABI_RESERVE(1)..(8) at end of struct (tab-indented)
-- user_struct: ANDROID_KABI_RESERVE(1), (2) at end of struct (tab-indented)
+Base patches (from qq481096767/haydn-droidspaces-kernel, GKI < 6.12 slots 1-3):
+  - include/linux/sched.h : SYSVIPC sysvsem/sysvshm -> ANDROID_KABI_USE(1..3)
+  - include/linux/sched/user.h : POSIX_MQUEUE mq_bytes -> ANDROID_KABI_USE(1)
 
-Follows official Droidspaces patches:
-- 001.GKI-below-6.12-fix_sysvipc_kabi_1_2_3.patch  (uses slots 1,2,3 - NOT 6,7,8!)
-- 002.5.10_or_lower_use_android_abi_padding_for_posix_mqueue.patch
+Extra patches (same technique, only take effect when the feature is enabled):
+  - include/linux/sched/user.h : FANOTIFY fanotify_listeners -> ANDROID_KABI_USE(2)
+  - include/linux/sched.h : PREEMPT_NOTIFIERS preempt_notifiers -> ANDROID_KABI_USE(4)
+  - include/linux/netdevice.h : VLAN_8021Q vlan_info -> ANDROID_KABI_USE(1) of struct net_device
 
-Key insight: haydn already pre-defines RESERVE(6/7/8), so we MUST use the 1_2_3 slot patch.
-The 1_2_3 patch replaces RESERVE(1-3) with an #ifdef CONFIG_SYSVIPC block that uses
-ANDROID_KABI_USE(1) and _ANDROID_KABI_REPLACE(RESERVE(2); RESERVE(3)) to relocate
-sysvsem/sysvshm into existing padding without breaking ABI.
+Under __GENKSYMS__ ANDROID_KABI_USE expands to the original u64 reserve, so the
+CRC of every symbol whose prototype references these structs stays identical
+to the stock LineageOS 23.2 kernel.
 """
+import os
 import re
 import sys
 
 
+def must_replace(content, old, new, label, path):
+    if old not in content:
+        print(f"ERROR: {label}: pattern not found in {path}")
+        sys.exit(1)
+    if content.count(old) != 1:
+        print(f"ERROR: {label}: pattern matched {content.count(old)} times in {path}")
+        sys.exit(1)
+    return content.replace(old, new)
+
+
 def apply_sched_h(path):
-    with open(path, "r") as f:
+    with open(path) as f:
         content = f.read()
 
-    # 1. Comment out original sysvsem/sysvshm inside CONFIG_SYSVIPC block (~line 1090)
+    # 1. Comment out original sysvsem/sysvshm inside CONFIG_SYSVIPC block
     content = re.sub(
         r"(#ifdef CONFIG_SYSVIPC\n)(\s*)struct sysv_sem\s+sysvsem;\n(\s*)struct sysv_shm\s+sysvshm;\n",
         r"\1\2// struct sysv_sem sysvsem;\n\3// struct sysv_shm sysvshm;\n",
         content,
     )
+    # 2. Comment out original preempt_notifiers field
+    content = must_replace(
+        content,
+        "#ifdef CONFIG_PREEMPT_NOTIFIERS\n"
+        "\t/* List of struct preempt_notifier: */\n"
+        "\tstruct hlist_head\t\tpreempt_notifiers;\n"
+        "#endif\n",
+        "/* preempt_notifiers moved to ANDROID_KABI_USE(4) */\n",
+        "preempt_notifiers field",
+        path,
+    )
 
-    # 2. Replace RESERVE(1-8) block with #ifdef CONFIG_SYSVIPC block (slots 1-3)
-    #    followed by RESERVE(4-8) unchanged.
-    #    Haydn uses tab indentation.
     old_block = ("\tANDROID_KABI_RESERVE(1);\n"
                  "\tANDROID_KABI_RESERVE(2);\n"
                  "\tANDROID_KABI_RESERVE(3);\n"
@@ -48,72 +67,102 @@ def apply_sched_h(path):
                  "\t\tANDROID_KABI_RESERVE(2);\n"
                  "\t\tANDROID_KABI_RESERVE(3);\n"
                  "\t#endif\n"
-                 "\tANDROID_KABI_RESERVE(4);\n"
+                 "\t#ifdef CONFIG_PREEMPT_NOTIFIERS\n"
+                 "\t\tANDROID_KABI_USE(4, struct hlist_head preempt_notifiers);\n"
+                 "\t#else\n"
+                 "\t\tANDROID_KABI_RESERVE(4);\n"
+                 "\t#endif\n"
                  "\tANDROID_KABI_RESERVE(5);\n"
                  "\tANDROID_KABI_RESERVE(6);\n"
                  "\tANDROID_KABI_RESERVE(7);\n"
                  "\tANDROID_KABI_RESERVE(8);\n")
-    if old_block in content:
-        content = content.replace(old_block, new_block)
-        print("  sched.h: replaced RESERVE(1-8) block with 1_2_3 slot CONFIG_SYSVIPC block")
-    else:
-        print("WARNING: could not find exact RESERVE(1-8) tab-indented block in sched.h")
-        # Debug: show what's actually there
-        import re as _re
-        m = _re.search(r"\tANDROID_KABI_RESERVE\(1\);.*?\tANDROID_KABI_RESERVE\(8\);", content, _re.DOTALL)
-        if m:
-            print("  Found block (repr):", repr(m.group()[:200]))
-
+    content = must_replace(content, old_block, new_block, "task_struct RESERVE(1-8)", path)
     with open(path, "w") as f:
         f.write(content)
     print("patched", path)
 
 
 def apply_user_h(path):
-    with open(path, "r") as f:
+    with open(path) as f:
         content = f.read()
 
-    # 1. Comment out mq_bytes inside CONFIG_POSIX_MQUEUE block.
-    #    haydn has an intervening comment line "/* protected by mq_lock */"
-    #    between the #ifdef and the declaration, so match the declaration itself.
     content = re.sub(
         r"^(\s*)unsigned long mq_bytes;.*$",
         r"\1// unsigned long mq_bytes;  // covered by ANDROID_KABI_USE(1)",
         content,
         flags=re.MULTILINE,
     )
-
-    # 2. Replace RESERVE(1);RESERVE(2); block with #ifdef CONFIG_POSIX_MQUEUE block
+    content = must_replace(
+        content,
+        "#ifdef CONFIG_FANOTIFY\n\tatomic_t fanotify_listeners;\n#endif\n",
+        "/* fanotify_listeners moved to ANDROID_KABI_USE(2) */\n",
+        "fanotify_listeners field",
+        path,
+    )
     old_block = "\tANDROID_KABI_RESERVE(1);\n\tANDROID_KABI_RESERVE(2);\n"
     new_block = ("\t#if defined(CONFIG_POSIX_MQUEUE)\n"
                  "\t\tANDROID_KABI_USE(1, unsigned long mq_bytes);\n"
-                 "\t\tANDROID_KABI_RESERVE(2);\n"
                  "\t#else\n"
                  "\t\tANDROID_KABI_RESERVE(1);\n"
+                 "\t#endif\n"
+                 "\t#if defined(CONFIG_FANOTIFY)\n"
+                 "\t\tANDROID_KABI_USE(2, atomic_t fanotify_listeners);\n"
+                 "\t#else\n"
                  "\t\tANDROID_KABI_RESERVE(2);\n"
                  "\t#endif\n")
-    if old_block in content:
-        content = content.replace(old_block, new_block)
-        print("  user.h: replaced RESERVE(1/2) block with CONFIG_POSIX_MQUEUE block")
-    else:
-        print("WARNING: could not find exact RESERVE(1/2) tab-indented block in user.h")
-
+    content = must_replace(content, old_block, new_block, "user_struct RESERVE(1/2)", path)
     with open(path, "w") as f:
         f.write(content)
     print("patched", path)
 
 
-if __name__ == "__main__":
-    apply_sched_h("include/linux/sched.h")
-    apply_user_h("include/linux/sched/user.h")
+def apply_netdevice_h(path):
+    with open(path) as f:
+        content = f.read()
 
-    # 3. Fix "TRACE_INCLUDE_PATH . -> trace file not found" globally:
-    #    every directory whose trace header uses TRACE_INCLUDE_PATH "." needs
-    #    -I$(src) in its Makefile so define_trace.h can resolve "./<file>.h".
-    import os
+    content = must_replace(
+        content,
+        "#if IS_ENABLED(CONFIG_VLAN_8021Q)\n\tstruct vlan_info __rcu\t*vlan_info;\n#endif\n",
+        "/* vlan_info moved to ANDROID_KABI_USE(1) of struct net_device */\n",
+        "net_device vlan_info field",
+        path,
+    )
+    old_tail = ("\tstruct bpf_xdp_entity\txdp_state[__MAX_XDP_MODE];\n"
+                "\n"
+                "\tANDROID_KABI_RESERVE(1);\n"
+                "\tANDROID_KABI_RESERVE(2);\n"
+                "\tANDROID_KABI_RESERVE(3);\n"
+                "\tANDROID_KABI_RESERVE(4);\n"
+                "\tANDROID_KABI_RESERVE(5);\n"
+                "\tANDROID_KABI_RESERVE(6);\n"
+                "\tANDROID_KABI_RESERVE(7);\n"
+                "\tANDROID_KABI_RESERVE(8);\n"
+                "\n};\n")
+    new_tail = ("\tstruct bpf_xdp_entity\txdp_state[__MAX_XDP_MODE];\n"
+                "\n"
+                "\t#if IS_ENABLED(CONFIG_VLAN_8021Q)\n"
+                "\t\tANDROID_KABI_USE(1, struct vlan_info __rcu *vlan_info);\n"
+                "\t#else\n"
+                "\t\tANDROID_KABI_RESERVE(1);\n"
+                "\t#endif\n"
+                "\tANDROID_KABI_RESERVE(2);\n"
+                "\tANDROID_KABI_RESERVE(3);\n"
+                "\tANDROID_KABI_RESERVE(4);\n"
+                "\tANDROID_KABI_RESERVE(5);\n"
+                "\tANDROID_KABI_RESERVE(6);\n"
+                "\tANDROID_KABI_RESERVE(7);\n"
+                "\tANDROID_KABI_RESERVE(8);\n"
+                "\n};\n")
+    content = must_replace(content, old_tail, new_tail, "net_device tail RESERVE(1-8)", path)
+    with open(path, "w") as f:
+        f.write(content)
+    print("patched", path)
+
+
+def fix_trace_include_path():
     fixed_dirs = []
     for root, dirs, files in os.walk("."):
-        if "/.git" in root or root.startswith("./.git"):
+        if "/.git" in root or root.startswith("./.git") or "/KernelSU" in root:
             continue
         for fn in files:
             if not fn.endswith(".h"):
@@ -134,10 +183,16 @@ if __name__ == "__main__":
                     with open(mkfile, "a") as f:
                         f.write("ccflags-y += -I$(src)\n")
                     fixed_dirs.append(root)
-                break  # one trace header per directory is enough
+                break
     for d in fixed_dirs:
         print("patched", d + "/Makefile", "(added ccflags-y += -I$(src))")
     if not fixed_dirs:
         print("INFO: no additional TRACE_INCLUDE_PATH directories needed fixing")
 
-    print("GKI KABI patches applied successfully (1_2_3 slot)")
+
+if __name__ == "__main__":
+    apply_sched_h("include/linux/sched.h")
+    apply_user_h("include/linux/sched/user.h")
+    apply_netdevice_h("include/linux/netdevice.h")
+    fix_trace_include_path()
+    print("GKI kABI patches applied successfully")

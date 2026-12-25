@@ -5,6 +5,14 @@ permissions:
 
 on:
   workflow_dispatch:
+    inputs:
+      variant:
+        description: 'main = capabilities set (flash candidate); kvm-exp = main + KVM/VHOST evidence build'
+        type: choice
+        default: main
+        options:
+          - main
+          - kvm-exp
 
 jobs:
   build:
@@ -19,9 +27,8 @@ jobs:
         run: |
           df -h /
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
-            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
-            /usr/lib/jvm /opt/pipx 2>/dev/null || true
-          sudo docker image prune -af 2>/dev/null || true
+            /usr/local/.ghcup /opt/hostedtoolcache /usr/local/share/boost \
+            /usr/lib/jvm /opt/pipx /usr/local/lib/node_modules 2>/dev/null || true
           df -h /
 
       - name: Install deps
@@ -69,6 +76,10 @@ jobs:
           git -C kernel switch --detach FETCH_HEAD
           test "$(git -C kernel rev-parse HEAD)" = "$KERNEL_REF"
           grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL)' kernel/Makefile
+          # Pin UTS_RELEASE to the stock vendor modules' vermagic: 5.4.302-qgki-g7ede20c8692e
+          # (dirty worktree would otherwise append -dirty and vendor modules refuse to load)
+          printf '%s' '-g7ede20c8692e' > kernel/.scmversion
+          cat kernel/.scmversion; echo
 
           git clone --no-checkout https://github.com/Baka-SU/BakaSU.git kernel/KernelSU
           git -C kernel/KernelSU switch --detach "$KSU_REF"
@@ -82,18 +93,21 @@ jobs:
           test -f kernel/drivers/kernelsu/Kconfig
           echo "BakaSU+SUSFS patch applied"
 
-      - name: Apply GKI kABI patches (SYSVIPC / POSIX_MQUEUE into KABI slots)
+      - name: Apply GKI kABI patches (SYSVIPC/POSIX_MQUEUE/FANOTIFY/PREEMPT_NOTIFIERS/VLAN slots)
         shell: bash
         run: |
           set -e
           cd kernel
           python3 "$GITHUB_WORKSPACE/scripts/apply_gki_kabi.py" | tee "$RUNNER_TEMP/kabi.log"
           grep -q 'ANDROID_KABI_USE(1, struct sysv_sem sysvsem)' include/linux/sched.h
-          grep -q 'ANDROID_KABI_USE(1, unsigned long mq_bytes)' include/linux/sched/user.h
           grep -q 'struct sysv_shm sysvshm' include/linux/sched.h
+          grep -q 'ANDROID_KABI_USE(4, struct hlist_head preempt_notifiers)' include/linux/sched.h
+          grep -q 'ANDROID_KABI_USE(1, unsigned long mq_bytes)' include/linux/sched/user.h
+          grep -q 'ANDROID_KABI_USE(2, atomic_t fanotify_listeners)' include/linux/sched/user.h
+          grep -q 'ANDROID_KABI_USE(1, struct vlan_info __rcu \*vlan_info)' include/linux/netdevice.h
           echo "kABI patch verified"
 
-      - name: Configure (stock LOS 23.2 config + namespaces fragment + KSU/SUSFS)
+      - name: Configure (stock LOS 23.2 config + namespaces + capabilities [+ KVM] + KSU/SUSFS)
         shell: bash
         run: |
           set -e
@@ -123,11 +137,17 @@ jobs:
             esac
           done < config/ksu-susfs.config.append
           apply_cfg config/haydn-droidspaces.fragment
+          apply_cfg config/haydn-capabilities.fragment
+          VARIANT="${{ inputs.variant }}"
+          echo "VARIANT=$VARIANT"
+          if [ "$VARIANT" = "kvm-exp" ]; then
+            apply_cfg config/kvm-experimental.fragment
+          fi
 
           export TARGET_PRODUCT=haydn
           make -C kernel O="$GITHUB_WORKSPACE/kernel-out" ARCH=arm64 LLVM=1 LLVM_IAS=1 -j4 olddefconfig 2>&1 | tail -20
           cp kernel-out/.config out/config.txt
-          python3 scripts/check-config.py config/stock-haydn-23.2-20261201.config out/config.txt
+          python3 scripts/check-config.py config/stock-haydn-23.2-20261201.config out/config.txt --mode "$VARIANT" | tee out/config-gate.txt
 
       - name: Build Image + modules (serial -j1, OOM-safe)
         shell: bash
@@ -152,8 +172,18 @@ jobs:
           cp kernel-out/arch/arm64/boot/Image out/Image
           cp kernel-out/Module.symvers kernel-out/modules.builtin out/
           find kernel-out -name '*.ko' -exec cp {} out/ \; 2>/dev/null || true
+          cat kernel-out/include/config/kernel.release | tee out/kernel-release.txt
+          test "$(cat kernel-out/include/config/kernel.release)" = "5.4.302-qgki-g7ede20c8692e"
           ls -la out/
           echo "########## SUCCESS ##########"
+
+      - name: Vendor module ABI gate (vendor __versions CRCs vs Module.symvers)
+        shell: bash
+        run: |
+          python3 scripts/check-vendor-crc.py \
+            --versions-file config/vendor-versions.txt \
+            --symvers kernel-out/Module.symvers \
+            --kernel-release 5.4.302-qgki-g7ede20c8692e | tee out/vendor-abi.txt
 
       - name: Collect evidence
         if: ${{ always() }}
@@ -161,8 +191,10 @@ jobs:
         run: |
           mkdir -p out
           cp "$RUNNER_TEMP/clang-version.txt" out/clang-version.txt 2>/dev/null || true
+          cp "$RUNNER_TEMP/kabi.log" out/kabi.log 2>/dev/null || true
           git -C kernel rev-parse HEAD > out/kernel-commit.txt 2>/dev/null || true
           git -C kernel/KernelSU rev-parse HEAD > out/bakasu-commit.txt 2>/dev/null || true
+          echo "${{ inputs.variant }}" > out/variant.txt
           sha256sum patches/los23-susfs.patch > out/patch.sha256 2>/dev/null || true
           [ -f kernel-out/.config ] && cp kernel-out/.config out/config.txt || true
           (cd out && sha256sum * > SHA256SUMS 2>/dev/null || true)
@@ -172,7 +204,7 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: haydn-ksu-lxc-kernel-${{ github.run_id }}
+          name: haydn-ksu-lxc-kernel-${{ inputs.variant }}-${{ github.run_id }}
           path: out/
           if-no-files-found: warn
           retention-days: 30
