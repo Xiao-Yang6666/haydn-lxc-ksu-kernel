@@ -1,0 +1,22 @@
+# ============================================================
+# BakaSU (KernelSU family) + SUSFS config for haydn
+# Kernel 5.4.302-qgki / LineageOS 23.2 (Android 16)
+# Base: czw63/haydn-sukisu los23-susfs-candidate (BakaSU 516d3e8)
+# Hook mode: SUSFS inline hook (KSU_SUSFS in Kconfig choice,
+#            MANUAL_HOOK / TRACEPOINT_HOOK stay off)
+# ============================================================
+CONFIG_KSU=y
+CONFIG_KSU_SUSFS=y
+# CONFIG_KSU_MANUAL_HOOK is not set
+# CONFIG_KSU_TRACEPOINT_HOOK is not set
+
+# SUSFS sub-features (Kconfig defaults are y, set explicitly)
+CONFIG_KSU_SUSFS_SUS_PATH=y
+CONFIG_KSU_SUSFS_SUS_MOUNT=y
+CONFIG_KSU_SUSFS_SUS_KSTAT=y
+CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+# CONFIG_KSU_SUSFS_ENABLE_LOG is not set
+CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+CONFIG_KSU_SUSFS_SUS_MAP=y

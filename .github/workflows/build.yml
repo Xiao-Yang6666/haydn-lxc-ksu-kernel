@@ -1,0 +1,178 @@
+name: Build haydn KSU (BakaSU+SUSFS) + Droidspaces namespaces kernel
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+            /usr/lib/jvm /opt/pipx 2>/dev/null || true
+          sudo docker image prune -af 2>/dev/null || true
+          df -h /
+
+      - name: Install deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev libelf-dev \
+            lz4 zstd cpio rsync git python3 python-is-python3 \
+            device-tree-compiler zip unzip curl ccache \
+            patch patchutils gperf liblz4-tool binutils-aarch64-linux-gnu
+
+      - name: Get clang toolchain (matches stock 23.2 compiler ID)
+        run: |
+          set -e
+          cd $HOME
+          BRANCH=android-16.0.0_r4
+          VER=clang-r563880c
+          echo "fetching $VER from $BRANCH"
+          git clone --depth 1 -b "$BRANCH" --filter=blob:none --sparse \
+            https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 \
+            prebuilt-clang
+          cd prebuilt-clang
+          test "$(git rev-parse HEAD)" = 9916fb51ccb914d62d35ad9a7b9b21d2ef046928
+          git sparse-checkout set "$VER"
+          cd ..
+          CLANG_DIR=$HOME/prebuilt-clang/$VER
+          test -x "$CLANG_DIR/bin/clang" || { echo "::error::clang missing"; exit 1; }
+          test -x "$CLANG_DIR/bin/ld.lld" || { echo "::error::ld.lld missing"; exit 1; }
+          echo "CLANG_DIR=$CLANG_DIR" >> $GITHUB_ENV
+          echo "$CLANG_DIR/bin" >> $GITHUB_PATH
+          "$CLANG_DIR/bin/clang" --version | tee "$RUNNER_TEMP/clang-version.txt" | head -2
+          grep -F 'Android (14054515,' "$RUNNER_TEMP/clang-version.txt"
+          grep -F '5e96669f06077099aa41290cdb4c5e6fa0f59349' "$RUNNER_TEMP/clang-version.txt"
+          du -sh "$CLANG_DIR"
+
+      - name: Clone kernel and integrate BakaSU + SUSFS + hooks
+        shell: bash
+        env:
+          KERNEL_REF: 7ede20c8692e0e0fc044754429e33cfd1d75c40d
+          KSU_REF: 516d3e87fbc986ccefdde2c2765f1700612441a9
+        run: |
+          set -e
+          git init kernel
+          git -C kernel fetch --depth 1 https://github.com/LineageOS/android_kernel_xiaomi_sm8350.git "$KERNEL_REF"
+          git -C kernel switch --detach FETCH_HEAD
+          test "$(git -C kernel rev-parse HEAD)" = "$KERNEL_REF"
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL)' kernel/Makefile
+
+          git clone --no-checkout https://github.com/Baka-SU/BakaSU.git kernel/KernelSU
+          git -C kernel/KernelSU switch --detach "$KSU_REF"
+          test "$(git -C kernel/KernelSU rev-parse HEAD)" = "$KSU_REF"
+
+          patch="$GITHUB_WORKSPACE/patches/los23-susfs.patch"
+          git -C kernel apply --check "$patch"
+          git -C kernel apply "$patch"
+          git -C kernel apply --reverse --check "$patch"
+          test -L kernel/drivers/kernelsu
+          test -f kernel/drivers/kernelsu/Kconfig
+          echo "BakaSU+SUSFS patch applied"
+
+      - name: Apply GKI kABI patches (SYSVIPC / POSIX_MQUEUE into KABI slots)
+        shell: bash
+        run: |
+          set -e
+          cd kernel
+          python3 "$GITHUB_WORKSPACE/scripts/apply_gki_kabi.py" | tee "$RUNNER_TEMP/kabi.log"
+          grep -q 'ANDROID_KABI_USE(1, struct sysv_sem sysvsem)' include/linux/sched.h
+          grep -q 'ANDROID_KABI_USE(1, unsigned long mq_bytes)' include/linux/sched/user.h
+          grep -q 'struct sysv_shm sysvshm' include/linux/sched.h
+          echo "kABI patch verified"
+
+      - name: Configure (stock LOS 23.2 config + namespaces fragment + KSU/SUSFS)
+        shell: bash
+        run: |
+          set -e
+          mkdir -p kernel-out out
+          cp config/stock-haydn-23.2-20261201.config kernel-out/.config
+          SC=kernel/scripts/config
+
+          apply_cfg() {
+            local file="$1"
+            while IFS='=' read -r key val; do
+              case "$key" in \#*|"") continue ;; esac
+              case "$val" in
+                y) "$SC" --file kernel-out/.config --enable "$key" ;;
+                n) "$SC" --file kernel-out/.config --disable "$key" ;;
+                m) "$SC" --file kernel-out/.config --module "$key" ;;
+                *) "$SC" --file kernel-out/.config --set-str "$key" "$val" ;;
+              esac
+            done < "$file"
+          }
+          # KSU/SUSFS lines may be "# CONFIG_X is not set"
+          while IFS= read -r line; do
+            case "$line" in
+              "# CONFIG_KSU_MANUAL_HOOK is not set") "$SC" --file kernel-out/.config --disable KSU_MANUAL_HOOK ;;
+              "# CONFIG_KSU_TRACEPOINT_HOOK is not set") "$SC" --file kernel-out/.config --disable KSU_TRACEPOINT_HOOK ;;
+              "# CONFIG_KSU_SUSFS_ENABLE_LOG is not set") "$SC" --file kernel-out/.config --disable KSU_SUSFS_ENABLE_LOG ;;
+              CONFIG_KSU*=y) "$SC" --file kernel-out/.config --enable "${line%%=*}" ;;
+            esac
+          done < config/ksu-susfs.config.append
+          apply_cfg config/haydn-droidspaces.fragment
+
+          export TARGET_PRODUCT=haydn
+          make -C kernel O="$GITHUB_WORKSPACE/kernel-out" ARCH=arm64 LLVM=1 LLVM_IAS=1 -j4 olddefconfig 2>&1 | tail -20
+          cp kernel-out/.config out/config.txt
+          python3 scripts/check-config.py config/stock-haydn-23.2-20261201.config out/config.txt
+
+      - name: Build Image + modules (serial -j1, OOM-safe)
+        shell: bash
+        run: |
+          exec 2>&1
+          export TARGET_PRODUCT=haydn
+          echo "########## memory ##########"
+          free -h || true
+          echo "########## build ##########"
+          make -C kernel O="$GITHUB_WORKSPACE/kernel-out" ARCH=arm64 LLVM=1 LLVM_IAS=1 -j1 Image modules 2>&1 | tee out/build.log | tail -60
+          RC=${PIPESTATUS[0]}
+          echo "########## make exit: $RC ##########"
+          if [ "$RC" -ne 0 ]; then
+            echo "########## FAILURE DETAIL ##########"
+            grep -nE "error:|Error [0-9]|fatal|Killed|undefined reference|No rule" out/build.log | head -60 || echo "(none)"
+            echo "--- last 80 lines ---"
+            tail -80 out/build.log
+            exit "$RC"
+          fi
+          test -s kernel-out/arch/arm64/boot/Image
+          test -s kernel-out/Module.symvers
+          cp kernel-out/arch/arm64/boot/Image out/Image
+          cp kernel-out/Module.symvers kernel-out/modules.builtin out/
+          find kernel-out -name '*.ko' -exec cp {} out/ \; 2>/dev/null || true
+          ls -la out/
+          echo "########## SUCCESS ##########"
+
+      - name: Collect evidence
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          mkdir -p out
+          cp "$RUNNER_TEMP/clang-version.txt" out/clang-version.txt 2>/dev/null || true
+          git -C kernel rev-parse HEAD > out/kernel-commit.txt 2>/dev/null || true
+          git -C kernel/KernelSU rev-parse HEAD > out/bakasu-commit.txt 2>/dev/null || true
+          sha256sum patches/los23-susfs.patch > out/patch.sha256 2>/dev/null || true
+          [ -f kernel-out/.config ] && cp kernel-out/.config out/config.txt || true
+          (cd out && sha256sum * > SHA256SUMS 2>/dev/null || true)
+          ls -la out/
+
+      - name: Upload artifacts
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: haydn-ksu-lxc-kernel-${{ github.run_id }}
+          path: out/
+          if-no-files-found: warn
+          retention-days: 30

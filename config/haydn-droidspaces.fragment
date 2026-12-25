@@ -1,0 +1,39 @@
+# Kernel configurations for full DroidSpaces support (GKI, haydn 5.4)
+# Based on official Droidspaces GKI documentation:
+# https://www.droidspaces.org/docs/kernel-configuration.html
+# Reference project: quilluna/android_kernel_oneplus_sm8350_ds (OnePlus 9, sm8350, 5.4.302)
+#
+# IMPORTANT: GKI kernels keep a fixed ABI. Only enable ABI-safe options.
+# CONFIG_CFS_BANDWIDTH and CONFIG_CGROUP_PIDS BREAK kABI - NEVER enable them.
+# CONFIG_CGROUP_NET_PRIO also caused "struct cgroup has no member id" on haydn 5.4.
+
+# --- IPC mechanisms (MUST HAVE) ---
+CONFIG_SYSVIPC=y
+CONFIG_POSIX_MQUEUE=y
+
+# --- Core namespace support (MUST HAVE) ---
+CONFIG_NAMESPACES=y
+CONFIG_PID_NS=y
+CONFIG_UTS_NS=y
+CONFIG_IPC_NS=y
+# Required by DroidSpaces v7.6.0+ for unprivileged containers
+# (user-namespace based). Does not change cred/nsproxy layout on 5.4 - ABI-safe.
+CONFIG_USER_NS=y
+
+# --- Seccomp support (MUST HAVE) ---
+CONFIG_SECCOMP=y
+CONFIG_SECCOMP_FILTER=y
+
+# --- ACL/xattr for owner-mapped bind mounts (v7.6.0 unprivileged mode) ---
+# tmpfs 上 setfacl/getfacl 需要；ext4/f2fs 的 POSIX ACL 已在 stock config 开启
+CONFIG_TMPFS_XATTR=y
+CONFIG_TMPFS_POSIX_ACL=y
+
+# --- Device filesystem support (RECOMMENDED for hardware access) ---
+# NOTE: DEVTMPFS_MOUNT must stay OFF on Android - auto-mounting /dev
+# conflicts with Android init/ueventd coldboot and bootloops.
+CONFIG_DEVTMPFS=y
+# CONFIG_DEVTMPFS_MOUNT is not set
+
+# --- Networking (MUST, per official GKI guide: Enhanced NAT support) ---
+CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y
