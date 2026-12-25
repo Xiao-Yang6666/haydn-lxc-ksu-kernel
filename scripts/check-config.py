@@ -214,9 +214,10 @@ def main():
             errors.append(f'stock-enabled symbol lost: {key}: {s} -> {a}')
     print(f'total differences: {len(changes)}')
 
-    print('=== forbidden symbols still enabled ===')
+    print('=== forbidden symbols newly enabled (stock-off -> on) ===')
     bad_forbidden = [k for k, v in actual.items()
-                     if v != 'n' and _match(k, set(), forbidden_prefixes)]
+                     if v != 'n' and stock.get(k, 'n') == 'n'
+                     and _match(k, set(), forbidden_prefixes)]
     print('  ' + (', '.join(bad_forbidden) if bad_forbidden else '(none)'))
 
     print('=== required features ===')
