@@ -190,9 +190,43 @@ def fix_trace_include_path():
         print("INFO: no additional TRACE_INCLUDE_PATH directories needed fixing")
 
 
+def fix_btrfs_probe_user_write():
+    """LineageOS's btrfs backport calls probe_user_write() but never defines it
+    (stock config has BTRFS_FS off, so nobody noticed). Provide a local
+    static helper so CONFIG_BTRFS_FS=y compiles."""
+    helper = (
+        "\nstatic inline int probe_user_write(void __user *dst, const void *src, size_t n)\n"
+        "{\n"
+        "\tif (!access_ok(dst, n))\n"
+        "\t\treturn -EFAULT;\n"
+        "\treturn copy_to_user(dst, src, n) ? -EFAULT : 0;\n"
+        "}\n"
+    )
+    p = "fs/btrfs/extent_io.c"
+    with open(p) as f:
+        c = f.read()
+    if "probe_user_write(void __user" not in c:
+        old = '#include "backref.h"\n#include "disk-io.h"\n'
+        new = old + "#include <linux/uaccess.h>\n" + helper
+        c = must_replace(c, old, new, "extent_io.c includes", p)
+        with open(p, "w") as f:
+            f.write(c)
+        print("patched", p, "(probe_user_write helper)")
+    p = "fs/btrfs/ioctl.c"
+    with open(p) as f:
+        c = f.read()
+    if "probe_user_write(void __user" not in c:
+        old = '#include "block-group.h"\n'
+        c = must_replace(c, old, old + helper, "ioctl.c includes", p)
+        with open(p, "w") as f:
+            f.write(c)
+        print("patched", p, "(probe_user_write helper)")
+
+
 if __name__ == "__main__":
     apply_sched_h("include/linux/sched.h")
     apply_user_h("include/linux/sched/user.h")
     apply_netdevice_h("include/linux/netdevice.h")
     fix_trace_include_path()
+    fix_btrfs_probe_user_write()
     print("GKI kABI patches applied successfully")
