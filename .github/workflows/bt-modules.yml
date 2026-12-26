@@ -1,0 +1,138 @@
+name: Build out-of-tree BT kernel modules (hci_vhci, hci_uart, btusb)
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches:
+      - bt-modules
+  workflow_dispatch:
+
+jobs:
+  build-bt-modules:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev libelf-dev \
+            lz4 zstd cpio rsync git python3 python-is-python3 \
+            device-tree-compiler kmod binutils-aarch64-linux-gnu
+
+      - name: Get clang-r563880c (matches running kernel)
+        run: |
+          set -e
+          cd $HOME
+          BRANCH=android-16.0.0_r4
+          VER=clang-r563880c
+          git clone --depth 1 -b "$BRANCH" --filter=blob:none --sparse \
+            https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 \
+            prebuilt-clang
+          cd prebuilt-clang
+          test "$(git rev-parse HEAD)" = 9916fb51ccb914d62d35ad9a7b9b21d2ef046928
+          git sparse-checkout set "$VER"
+          CLANG_DIR=$HOME/prebuilt-clang/$VER
+          echo "CLANG_DIR=$CLANG_DIR" >> $GITHUB_ENV
+          echo "$CLANG_DIR/bin" >> $GITHUB_PATH
+          "$CLANG_DIR/bin/clang" --version | head -2
+
+      - name: Clone kernel and apply exact running-kernel patches
+        shell: bash
+        env:
+          KERNEL_REF: 7ede20c8692e0e0fc044754429e33cfd1d75c40d
+          KSU_REF: 516d3e87fbc986ccefdde2c2765f1700612441a9
+        run: |
+          set -e
+          git init kernel
+          git -C kernel fetch --depth 1 https://github.com/LineageOS/android_kernel_xiaomi_sm8350.git "$KERNEL_REF"
+          git -C kernel switch --detach FETCH_HEAD
+          printf '%s' '-g7ede20c8692e' > kernel/.scmversion
+
+          git clone --no-checkout https://github.com/Baka-SU/BakaSU.git kernel/KernelSU
+          git -C kernel/KernelSU switch --detach "$KSU_REF"
+          git -C kernel apply "$GITHUB_WORKSPACE/patches/los23-susfs.patch"
+          (cd kernel && python3 "$GITHUB_WORKSPACE/scripts/apply_gki_kabi.py")
+
+      - name: Prepare modules_prepare and build drivers/bluetooth modules
+        shell: bash
+        run: |
+          set -e
+          mkdir -p kernel-out out
+          cp bt-ref/config.txt kernel-out/.config
+          SC=kernel/scripts/config
+          "$SC" --file kernel-out/.config --module BT_HCIVHCI
+          "$SC" --file kernel-out/.config --module BT_HCIUART
+          "$SC" --file kernel-out/.config --enable BT_HCIUART_H4
+          "$SC" --file kernel-out/.config --module BT_HCIBTUSB
+          "$SC" --file kernel-out/.config --enable BT_HCIBTUSB_BCM
+          "$SC" --file kernel-out/.config --enable BT_HCIBTUSB_RTL
+
+          export TARGET_PRODUCT=haydn
+          make -C kernel O="$GITHUB_WORKSPACE/kernel-out" ARCH=arm64 LLVM=1 LLVM_IAS=1 -j4 olddefconfig
+          grep -E '^CONFIG_BT_' kernel-out/.config | tee out/bt-config.txt
+
+          make -C kernel O="$GITHUB_WORKSPACE/kernel-out" ARCH=arm64 LLVM=1 LLVM_IAS=1 -j4 modules_prepare
+          cp bt-ref/Module.symvers kernel-out/Module.symvers
+
+          make -C kernel O="$GITHUB_WORKSPACE/kernel-out" ARCH=arm64 LLVM=1 LLVM_IAS=1 -j4 \
+            M=drivers/bluetooth KBUILD_EXTRA_SYMBOLS="$GITHUB_WORKSPACE/bt-ref/Module.symvers" modules
+
+          ls -la kernel-out/drivers/bluetooth/*.ko
+          for f in hci_vhci.ko hci_uart.ko btusb.ko btintel.ko btbcm.ko btrtl.ko; do
+            if [ -f "kernel-out/drivers/bluetooth/$f" ]; then
+              cp "kernel-out/drivers/bluetooth/$f" out/
+            fi
+          done
+
+      - name: Verify vermagic, CFI, and modversions CRCs
+        shell: bash
+        run: |
+          set -e
+          for ko in out/*.ko; do
+            echo "=== $ko ==="
+            modinfo "$ko" | tee -a out/verify.txt
+            readelf -s "$ko" | grep -E '__cfi_check|__this_module' | tee -a out/verify.txt
+            modprobe --dump-modversions "$ko" | tee -a out/verify.txt
+          done
+          python3 - <<'PY'
+          import subprocess, glob, sys
+          sym = {}
+          with open('bt-ref/Module.symvers') as f:
+              for line in f:
+                  parts = line.strip().split('\t')
+                  if len(parts) >= 2:
+                      sym[parts[1]] = int(parts[0], 16)
+          ok = True
+          for ko in sorted(glob.glob('out/*.ko')):
+              out = subprocess.check_output(['modprobe', '--dump-modversions', ko], text=True)
+              checked = 0
+              for line in out.splitlines():
+                  crc_s, name = line.strip().split('\t')
+                  crc = int(crc_s, 16)
+                  checked += 1
+                  if name in sym:
+                      if sym[name] != crc:
+                          print(f'MISMATCH {ko}: {name} got {crc:#x} expected {sym[name]:#x}')
+                          ok = False
+                  else:
+                      print(f'EXTERNAL_OR_INTERMOD {ko}: {name} ({crc:#x})')
+              print(f'OK {ko}: {checked} symbols checked')
+          if not ok:
+              sys.exit(1)
+          PY
+          sha256sum out/*.ko > out/SHA256SUMS
+          cat out/SHA256SUMS
+
+      - name: Upload BT modules artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: haydn-bt-modules-${{ github.run_id }}
+          path: out/
+          retention-days: 14
