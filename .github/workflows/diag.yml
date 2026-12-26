@@ -1,0 +1,124 @@
+name: diag-crc (genksyms CRC bisect over CONFIG variants)
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      variants:
+        description: 'space separated variant names (empty = all)'
+        type: string
+        default: ''
+
+jobs:
+  diag:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev libelf-dev \
+            lz4 zstd cpio rsync git python3 python-is-python3 \
+            device-tree-compiler zip unzip curl ccache \
+            patch patchutils gperf liblz4-tool binutils-aarch64-linux-gnu
+
+      - name: Get clang toolchain (matches stock 23.2 compiler ID)
+        run: |
+          set -e
+          cd $HOME
+          BRANCH=android-16.0.0_r4
+          VER=clang-r563880c
+          git clone --depth 1 -b "$BRANCH" --filter=blob:none --sparse \
+            https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 \
+            prebuilt-clang
+          cd prebuilt-clang
+          test "$(git rev-parse HEAD)" = 9916fb51ccb914d62d35ad9a7b9b21d2ef046928
+          git sparse-checkout set "$VER"
+          cd ..
+          CLANG_DIR=$HOME/prebuilt-clang/$VER
+          test -x "$CLANG_DIR/bin/clang"
+          echo "$CLANG_DIR/bin" >> $GITHUB_PATH
+
+      - name: Clone kernel and integrate BakaSU + SUSFS + hooks
+        shell: bash
+        env:
+          KERNEL_REF: 7ede20c8692e0e0fc044754429e33cfd1d75c40d
+          KSU_REF: 516d3e87fbc986ccefdde2c2765f1700612441a9
+        run: |
+          set -e
+          git init kernel
+          git -C kernel fetch --depth 1 https://github.com/LineageOS/android_kernel_xiaomi_sm8350.git "$KERNEL_REF"
+          git -C kernel switch --detach FETCH_HEAD
+          printf '%s' '-g7ede20c8692e' > kernel/.scmversion
+          git clone --no-checkout https://github.com/Baka-SU/BakaSU.git kernel/KernelSU
+          git -C kernel/KernelSU switch --detach "$KSU_REF"
+          git -C kernel apply patches/los23-susfs.patch
+          test -f kernel/drivers/kernelsu/Kconfig
+
+      - name: Apply GKI kABI patches
+        shell: bash
+        run: |
+          set -e
+          cd kernel
+          python3 "$GITHUB_WORKSPACE/scripts/apply_gki_kabi.py"
+
+      - name: Configure (same as main build)
+        shell: bash
+        run: |
+          set -e
+          mkdir -p kernel-out out
+          cp config/stock-haydn-23.2-20261201.config kernel-out/.config
+          SC=kernel/scripts/config
+          apply_cfg() {
+            local file="$1"
+            while IFS='=' read -r key val; do
+              case "$key" in \#*|"") continue ;; esac
+              case "$val" in
+                y) "$SC" --file kernel-out/.config --enable "$key" ;;
+                n) "$SC" --file kernel-out/.config --disable "$key" ;;
+                m) "$SC" --file kernel-out/.config --module "$key" ;;
+                *) "$SC" --file kernel-out/.config --set-str "$key" "$val" ;;
+              esac
+            done < "$file"
+          }
+          while IFS= read -r line; do
+            case "$line" in
+              "# CONFIG_KSU_MANUAL_HOOK is not set") "$SC" --file kernel-out/.config --disable KSU_MANUAL_HOOK ;;
+              "# CONFIG_KSU_TRACEPOINT_HOOK is not set") "$SC" --file kernel-out/.config --disable KSU_TRACEPOINT_HOOK ;;
+              "# CONFIG_KSU_SUSFS_ENABLE_LOG is not set") "$SC" --file kernel-out/.config --disable KSU_SUSFS_ENABLE_LOG ;;
+              CONFIG_KSU*=y) "$SC" --file kernel-out/.config --enable "${line%%=*}" ;;
+            esac
+          done < config/ksu-susfs.config.append
+          apply_cfg config/haydn-droidspaces.fragment
+          apply_cfg config/haydn-capabilities.fragment
+          export TARGET_PRODUCT=haydn
+          make -C kernel O="$GITHUB_WORKSPACE/kernel-out" ARCH=arm64 LLVM=1 LLVM_IAS=1 -j4 olddefconfig 2>&1 | tail -5
+
+      - name: Prepare + build initial target objects
+        shell: bash
+        run: |
+          set -e
+          export TARGET_PRODUCT=haydn
+          make -C kernel O="$GITHUB_WORKSPACE/kernel-out" ARCH=arm64 LLVM=1 LLVM_IAS=1 -j4 prepare 2>&1 | tail -15
+
+      - name: CRC bisect
+        shell: bash
+        run: |
+          set -e
+          python3 scripts/diag-crc.py kernel "$GITHUB_WORKSPACE/kernel-out" config/vendor-versions.txt ${{ inputs.variants }} 2>&1 | tee out/diag-crc.txt
+
+      - name: Upload diagnostic
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: diag-crc-${{ github.run_id }}
+          path: out/
+          if-no-files-found: warn
+          retention-days: 14
