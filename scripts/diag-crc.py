@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 KERNEL = os.path.abspath(sys.argv[1])
 OUT = os.path.abspath(sys.argv[2])
@@ -20,15 +21,18 @@ TARGETS = [
     "fs/file.o",
     "drivers/base/core.o",
     "net/core/skbuff.o",
+    "net/core/dev.o",
+    "net/core/net_namespace.o",
     "kernel/sched/core.o",
     "kernel/fork.o",
-    "mm/page_alloc.o",
+    "mm/page-alloc.o",
     "mm/shmem.o",
     "lib/kobject_uevent.o",
     "crypto/api.o",
     "mm/slab_common.o",
     "kernel/module.o",
     "net/netlink/af_netlink.o",
+    "net/netlink/genetlink.o",
 ]
 
 AUTOCONF = os.path.join(OUT, "include/generated/autoconf.h")
@@ -87,27 +91,53 @@ def run(cmd, cwd=None, check=True):
     return p.stdout
 
 
-def build_targets():
+def build_targets(verbose=False):
     for t in TARGETS:
         for p in (os.path.join(OUT, t), os.path.join(OUT, t + ".symversions")):
             if os.path.exists(p):
                 os.unlink(p)
     env = dict(os.environ, TARGET_PRODUCT="haydn")
-    run(["make", "-C", KERNEL, "O=" + OUT, "ARCH=arm64", "LLVM=1",
-         "LLVM_IAS=1", "-j4"] + TARGETS, cwd=os.path.dirname(KERNEL))
+    t0 = time.time()
+    out = run(["make", "-C", KERNEL, "O=" + OUT, "ARCH=arm64", "LLVM=1",
+               "LLVM_IAS=1", "-j4"] + TARGETS, cwd=os.path.dirname(KERNEL))
+    dt = time.time() - t0
+    missing = [t for t in TARGETS if not os.path.exists(os.path.join(OUT, t))]
+    sys.stdout.write(f"  make took {dt:.1f}s; missing .o: {missing}\n")
+    if verbose or missing:
+        lines = [l for l in out.splitlines() if l.strip()]
+        key = [l for l in lines
+               if re.search(r"\b(CC|LD|AR|SYMVER|HOSTCC|HOSTLD|genksyms)\b|Nothing to be done|No rule|rror|Stop\.", l)]
+        sys.stdout.write(f"  make output lines={len(lines)} key lines:\n")
+        for l in key[:40]:
+            sys.stdout.write("    | " + l[:220] + "\n")
+        if not key:
+            for l in lines[-25:]:
+                sys.stdout.write("    | " + l[:220] + "\n")
+        for t in TARGETS[:4]:
+            d = os.path.join(OUT, os.path.dirname(t))
+            try:
+                sys.stdout.write(f"  ls {d}: {sorted(os.listdir(d))[:12]}\n")
+            except OSError as e:
+                sys.stdout.write(f"  ls {d}: {e}\n")
+        sys.stdout.write("  autoconf.h FANOTIFY/BRIDGE lines: " +
+                         " / ".join(l for l in open(AUTOCONF).read().splitlines()
+                                    if "FANOTIFY" in l or "BRIDGE_NETFILTER" in l) + "\n")
+    sys.stdout.flush()
 
 
 def collect_crcs():
     res = {}
+    files = 0
     for t in TARGETS:
         p = os.path.join(OUT, t + ".symversions")
         if not os.path.exists(p):
             continue
+        files += 1
         for line in open(p):
-            m = re.match(r"\s*(0x[0-9a-fA-F]+)\s+(\S+)", line)
+            m = re.match(r"\s*__crc_(\w+)\s*=\s*(0x[0-9a-fA-F]+)\s*;", line)
             if m:
-                res[m.group(2)] = int(m.group(1), 16)
-    return res
+                res[m.group(1)] = int(m.group(2), 16)
+    return res, files
 
 
 def set_autoconf(off):
@@ -121,7 +151,6 @@ def set_autoconf(off):
             if name in off:
                 continue
         out.append(l)
-    # make sure disabled symbols are not defined anywhere else
     with open(AUTOCONF, "w") as f:
         f.write("\n".join(out) + "\n")
     os.utime(AUTOCONF_OLD, None)
@@ -133,21 +162,25 @@ def main():
     variants = [v for v in VARIANTS if not WANT_VARIANTS or v in WANT_VARIANTS]
     summary = []
     try:
-        for name in variants:
+        for i, name in enumerate(variants):
+            sys.stdout.write(f"### VARIANT {name}\n")
+            sys.stdout.flush()
             with open(AUTOCONF, "w") as f:
                 f.write(orig)
             off = VARIANTS[name].get("off", [])
             if off:
                 set_autoconf(set(off))
-            build_targets()
-            crcs = collect_crcs()
+            build_targets(verbose=(i == 0))
+            crcs, files = collect_crcs()
             present = [s for s in vendor if s in crcs]
             mism = sorted(s for s in present if crcs[s] != vendor[s])
             matched = len(present) - len(mism)
-            print(f"### VARIANT {name}: built_symbols={len(crcs)} "
-                  f"vendor_present={len(present)} match={matched} "
-                  f"mismatch={len(mism)}")
-            print("  mismatching:", " ".join(mism[:80]))
+            sys.stdout.write(f"  RESULT {name}: symversion_files={files} "
+                             f"built_symbols={len(crcs)} "
+                             f"vendor_present={len(present)} match={matched} "
+                             f"mismatch={len(mism)}\n")
+            sys.stdout.write("  mismatching: " + " ".join(mism[:120]) + "\n")
+            sys.stdout.flush()
             summary.append((name, len(present), matched, len(mism)))
     finally:
         with open(AUTOCONF, "w") as f:

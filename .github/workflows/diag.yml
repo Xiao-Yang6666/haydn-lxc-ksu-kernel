@@ -29,20 +29,31 @@ jobs:
             device-tree-compiler zip unzip curl ccache \
             patch patchutils gperf liblz4-tool binutils-aarch64-linux-gnu
 
+      - name: Cache clang toolchain
+        id: clang-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/prebuilt-clang/clang-r563880c
+          key: clang-r563880c-android-16.0.0_r4-v1
+
       - name: Get clang toolchain (matches stock 23.2 compiler ID)
         run: |
           set -e
           cd $HOME
           BRANCH=android-16.0.0_r4
           VER=clang-r563880c
-          git clone --depth 1 -b "$BRANCH" --filter=blob:none --sparse \
-            https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 \
-            prebuilt-clang
-          cd prebuilt-clang
-          test "$(git rev-parse HEAD)" = 9916fb51ccb914d62d35ad9a7b9b21d2ef046928
-          git sparse-checkout set "$VER"
-          cd ..
           CLANG_DIR=$HOME/prebuilt-clang/$VER
+          if [ ! -x "$CLANG_DIR/bin/clang" ]; then
+            git clone --depth 1 -b "$BRANCH" --filter=blob:none --sparse \
+              https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 \
+              prebuilt-clang
+            cd prebuilt-clang
+            test "$(git rev-parse HEAD)" = 9916fb51ccb914d62d35ad9a7b9b21d2ef046928
+            git sparse-checkout set "$VER"
+            cd ..
+          else
+            echo "clang toolchain restored from cache"
+          fi
           test -x "$CLANG_DIR/bin/clang"
           echo "$CLANG_DIR/bin" >> $GITHUB_PATH
 
