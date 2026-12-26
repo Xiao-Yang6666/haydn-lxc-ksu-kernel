@@ -25,7 +25,7 @@ TARGETS = [
     "net/core/net_namespace.o",
     "kernel/sched/core.o",
     "kernel/fork.o",
-    "mm/page-alloc.o",
+    "mm/page_alloc.o",
     "mm/shmem.o",
     "lib/kobject_uevent.o",
     "crypto/api.o",
