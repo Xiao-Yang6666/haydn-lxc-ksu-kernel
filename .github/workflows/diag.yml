@@ -59,7 +59,7 @@ jobs:
           printf '%s' '-g7ede20c8692e' > kernel/.scmversion
           git clone --no-checkout https://github.com/Baka-SU/BakaSU.git kernel/KernelSU
           git -C kernel/KernelSU switch --detach "$KSU_REF"
-          git -C kernel apply patches/los23-susfs.patch
+          git -C kernel apply "$GITHUB_WORKSPACE/patches/los23-susfs.patch"
           test -f kernel/drivers/kernelsu/Kconfig
 
       - name: Apply GKI kABI patches
