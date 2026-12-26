@@ -7,12 +7,13 @@ on:
   workflow_dispatch:
     inputs:
       variant:
-        description: 'main = capabilities set (flash candidate); kvm-exp = main + KVM/VHOST evidence build'
+        description: 'main = capabilities set (flash candidate, ABI gate enforced); kvm-exp = main + KVM/VHOST evidence build; probe-abi-mismatch = EXPERIMENTAL main build that continues past a failing ABI gate (never flash)'
         type: choice
         default: main
         options:
           - main
           - kvm-exp
+          - probe-abi-mismatch
 
 jobs:
   build:
@@ -139,7 +140,9 @@ jobs:
           export TARGET_PRODUCT=haydn
           make -C kernel O="$GITHUB_WORKSPACE/kernel-out" ARCH=arm64 LLVM=1 LLVM_IAS=1 -j4 olddefconfig 2>&1 | tail -20
           cp kernel-out/.config out/config.txt
-          python3 scripts/check-config.py config/stock-haydn-23.2-20261201.config out/config.txt --mode "$VARIANT" | tee out/config-gate.txt
+          GATE_MODE="$VARIANT"
+          if [ "$VARIANT" = "probe-abi-mismatch" ]; then GATE_MODE=main; fi
+          python3 scripts/check-config.py config/stock-haydn-23.2-20261201.config out/config.txt --mode "$GATE_MODE" | tee out/config-gate.txt
 
       - name: Build Image + modules (serial -j1, OOM-safe)
         shell: bash
@@ -170,12 +173,30 @@ jobs:
           echo "########## SUCCESS ##########"
 
       - name: Vendor module ABI gate (vendor __versions CRCs vs Module.symvers)
+        id: abi_gate
+        # EXPERIMENTAL probe variant only: gate still runs and reports; a failure is not
+        # allowed to stop the run so the Image can be pulled for a temporary `fastboot boot`.
+        # The gate is never turned green: the job keeps a failed/red gate step and the
+        # artifact is clearly marked DO-NOT-FLASH.
+        continue-on-error: ${{ inputs.variant == 'probe-abi-mismatch' }}
         shell: bash
         run: |
+          set -o pipefail
           python3 scripts/check-vendor-crc.py \
             --versions-file config/vendor-versions.txt \
             --symvers kernel-out/Module.symvers \
             --kernel-release 5.4.302-qgki-g7ede20c8692e | tee out/vendor-abi.txt
+
+      - name: Mark experimental probe artifact (never flash)
+        if: ${{ always() && inputs.variant == 'probe-abi-mismatch' }}
+        shell: bash
+        run: |
+          cat > out/EXPERIMENTAL-probe-abi-mismatch-DO-NOT-FLASH.txt <<'MARKER'
+          EXPERIMENTAL probe-abi-mismatch build.
+          The Vendor module ABI gate result in vendor-abi.txt is the real result (may be FAIL).
+          This Image/boot is ONLY for temporary `fastboot boot` probing. DO NOT `fastboot flash`.
+          MARKER
+          echo "::warning::probe-abi-mismatch is an EXPERIMENTAL build (ABI gate step result: ${{ steps.abi_gate.outcome }}); do not flash"
 
       - name: Collect evidence
         if: ${{ always() }}
